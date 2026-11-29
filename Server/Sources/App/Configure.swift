@@ -25,5 +25,6 @@ func configure(_ app: Application) async throws {
     app.databases.use(.postgres(configuration: config), as: .psql)
     
     app.migrations.add(CreateSchema())
+    app.migrations.add(AddDevicesAndNotifications())
     app.asyncCommands.use(RunCycleCommand(), as: "run-cycle")
 }

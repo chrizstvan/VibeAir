@@ -49,6 +49,7 @@ struct RunCycleCommand: AsyncCommand {
             }
 
             try await logMissingStations(sql, fetchedAt: fetchedAt, logger: logger)
+            try await updateCellEstimates(sql, hour: scheduledFor, logger: logger)
             try await finish(sql, cycleID: cycleID, status: "succeeded",
                              seen: observations.count, inserted: inserted, error: nil)
             logger.info("Cycle completed: \(observations.count) readings, \(inserted) new")
@@ -146,5 +147,63 @@ struct RunCycleCommand: AsyncCommand {
                 stations_seen = \(bind: seen), readings_inserted = \(bind: inserted), error = \(bind: error)
             where id = \(bind: cycleID)
             """).run()
+    }
+}
+
+
+extension RunCycleCommand {
+    private func updateCellEstimates(_ sql: SQLDatabase, hour: Date, logger: Logger) async throws {
+        guard let factorRow = try await sql.raw("""
+                select divide_by from calibration_factors
+                where source_id = 'airgradient' and valid_from <= now()
+                order by valid_from desc limit 1
+                """).first() else {
+            throw Abort(.internalServerError, reason: "Faktor kalibrasi AirGradient belum ada")
+        }
+        let factor = try factorRow.decode(column: "divide_by", as: Double.self)
+
+        let cellRows = try await sql.raw("select distinct h3_res7 from devices").all()
+        for row in cellRows {
+            let cell = H3Cell(postgresValue: try row.decode(column: "h3_res7", as: Int64.self))
+            let found = try await samples(sql, cell: cell, hour: hour, factor: factor)
+            logger.info("Sel \(cell.hex): \(found.count) sensor ditemukan")
+            guard let estimate = CellEstimator.estimate(found) else {
+                logger.info("Sel \(cell.hex): tidak ada sensor dalam 5 km")
+                continue
+            }
+            try await sql.raw("""
+                insert into cell_estimates (h3_res7, hour, pm25, low, high, sensor_count, method)
+                values (\(bind: cell.postgresValue), \(bind: hour), \(bind: estimate.pm25),
+                        \(bind: estimate.low), \(bind: estimate.high), \(bind: estimate.sensorCount), 'idw_v1')
+                on conflict (h3_res7, hour) do update set
+                    pm25 = excluded.pm25, low = excluded.low, high = excluded.high,
+                    sensor_count = excluded.sensor_count, method = excluded.method
+                """).run()
+        }
+    }
+    
+    private func samples(_ sql: SQLDatabase, cell: H3Cell, hour: Date, factor: Double) async throws -> [SensorSample] {
+        let center = try cell.center
+        let rows = try await sql.raw("""
+            select distinct on (s.id) r.pm25, s.kind,
+                   ST_Distance(s.location,
+                       ST_SetSRID(ST_MakePoint(\(bind: center.longitude), \(bind: center.latitude)), 4326)::geography) / 1000
+                       as distance_km
+            from readings r join stations s on s.id = r.station_id
+            where r.quality = 'ok'
+              and r.measured_at > \(bind: hour.addingTimeInterval(-2 * 3600))
+              and s.kind in ('low_cost', 'reference_hourly')
+              and ST_DWithin(s.location,
+                    ST_SetSRID(ST_MakePoint(\(bind: center.longitude), \(bind: center.latitude)), 4326)::geography, 5000)
+            order by s.id, r.measured_at desc
+            """).all()
+        return try rows.map { row in
+            let raw = try row.decode(column: "pm25", as: Double.self)
+            let kind = try row.decode(column: "kind", as: String.self)
+            return SensorSample(
+                pm25: kind == "low_cost" ? raw / factor : raw,
+                distanceKm: try row.decode(column: "distance_km", as: Double.self)
+            )
+        }
     }
 }
