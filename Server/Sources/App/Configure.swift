@@ -27,4 +27,8 @@ func configure(_ app: Application) async throws {
     app.migrations.add(CreateSchema())
     app.migrations.add(AddDevicesAndNotifications())
     app.asyncCommands.use(RunCycleCommand(), as: "run-cycle")
+    
+    app.http.server.configuration.hostname = "0.0.0.0"
+    app.http.server.configuration.port = Environment.get("PORT").flatMap(Int.init) ?? 8080
+    try routes(app)
 }

@@ -1,10 +1,3 @@
-//
-//  File.swift
-//  Server
-//
-//  Created by Christian Stevanus on 28/11/26.
-//
-
 import Fluent
 import SQLKit
 
